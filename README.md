@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 [![Platform](https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white)](https://developer.android.com/)
 [![Engine](https://img.shields.io/badge/GeckoView-160-FF7139?logo=firefox&logoColor=white)](https://mozilla.github.io/geckoview/)
-[![Extension](https://img.shields.io/badge/i18n-Built--in%20%E4%B8%AD%E6%96%87%20v1.1.1-2563EB)](#built-in-chinese-localization-plugin)
+[![Extension](https://img.shields.io/badge/i18n-Built--in%20%E4%B8%AD%E6%96%87%20v1.3.0-2563EB)](#built-in-chinese-localization-plugin)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 An unofficial, open-source Android client for **Google Antigravity Remote Control**, built on **Mozilla GeckoView 160** and a bundled **WebExtension** (`ag-remote-zh@agremote.local`). It solves the everyday pain points of using the official mobile web dashboard—persistent sign-in, OAuth redirect handling, built-in Simplified Chinese UI localization, full-screen ergonomics, and background-resume stream recovery.
@@ -20,7 +20,7 @@ An unofficial, open-source Android client for **Google Antigravity Remote Contro
 | Repeatedly re-opening tabs & re-authenticating | Persistent non-private **GeckoView** profile keeps Google cookies across restarts (`Android WebView` `403 disallowed_useragent` bypassed natively because GeckoView is standard Firefox). |
 | Google verification jumping out to external browser | In-app `NavigationDelegate` & OAuth popup overlay keep `accounts.google.*` regional SSO flows (`accounts.google.com.hk`, `google.co.jp`, etc.) inside the app. |
 | English-only interface & tiny mobile browser chrome | Built-in **WebExtension** translates 480+ Antigravity UI controls & dynamic badges into Simplified Chinese across both outer shell and inner iframe—with one-tap lossless toggle back to English. |
-| Slow cold reloads & frozen streams after backgrounding | Pre-warms `GeckoSession` on startup, remembers your last machine (`/r/...`), keeps the session warm on Back (`moveTaskToBack`), and auto-recovers stalled streams on foreground resume while protecting unsent drafts. |
+| Slow cold reloads & frozen streams after backgrounding | Pre-warms `GeckoSession` + static origins on startup, caches versioned assets (`200`/`304`) & JS bytecode locally, hydrates the last telemetry snapshot immediately on cold start, maintains a `45s` HTTP/2 keep-alive heartbeat with **Background Keep-Alive**, and auto-recovers stalled streams while protecting unsent drafts. |
 
 ---
 
@@ -47,9 +47,12 @@ An unofficial, open-source Android client for **Google Antigravity Remote Contro
 - **Native System Integration**: Supports Android file picker uploads (`PromptDelegate`), direct attachment downloads to the system **Downloads** folder (`onExternalResponse`), Web Notifications forwarding, keep-screen-on toggle, and `https://antigravity.google.com/*` deep links.
 - **Security Hardening**: Enforces HTTPS by default (allowing cleartext only on `127.0.0.1` / `localhost`), disables cloud/ADB backup of session cookies (`allowBackup="false"`), and sanitizes external `intent://` handoffs.
 
-### 4. Speed, Network Switch Resilience & Recovery
-- **Cold-Start Pre-Warming & Early Preconnect**: Initializes and loads your last connected remote machine (`/r/...`, excluding transient `?p=onboarding` / `login` redirects) during `Application.onCreate()`, disables GeckoView SafeBrowsing/tracking list sync & DoH probing (to avoid background VPN contention), and injects `document_start` `<link rel="preconnect">` hints for static iframe origins.
-- **Network Switch, Instance Timeout & Error Fallback**: Listens to Android `ConnectivityManager.NetworkCallback` to soft-wake and recover after Wi-Fi/5G/VPN switches; surfaces a non-blocking quick-reconnect banner if an outer instance handshake exceeds `18s`, shows a localized Chinese fallback screen on network/proxy/SSL errors (`onLoadError`), and protects `onCrash`/`onKill` recovery with a 3-in-30s circuit breaker.
+### 4. Speed, Caching, Background Keep-Alive & Recovery
+- **Immutable Versioned Asset Cache (`200` & `304` Rewrites)**: Bundles a `webRequest.onHeadersReceived` cache policy (`perf_cache.js`) that marks semver-versioned static assets (`antigravity.static.usercontent.goog/web/<semver>/...`) on both `200` and `304` responses as `immutable` (`max-age=31536000`) and versioned HTML shells for 24h (`max-age=86400`), while passing through `Set-Cookie`, auth endpoints, and `antigravity.google.com` untouched.
+- **512 MB Cache, Telemetry Blocker & Single-Process Gecko Tuning**: Applies `geckoview-perf-config.yaml` at runtime initialization to enable SpiderMonkey JS bytecode caching, a `512 MB` disk cache (with `128 MB` max entry size for large bundles), `preload_chunk_count`, RCWN opt-out, `64 MB` memory cache, higher HTTP/2 concurrency, `0ms` initial paint delay, single-content-process execution (`fission.autostart: false`, `dom.ipc.processPrelaunch.enabled: false`, `dom.ipc.processCount: 1`), and HTTP/3 opt-out while keeping IPv6 intact. A lightweight `webRequest.onBeforeRequest` blocker suppresses non-critical telemetry endpoints (`csp.withgoogle.com`, `play.google.com/log`, and Antigravity `cspreport` / `web-reports`) without touching `/r/...`, `batchexecute`, auth, or workspace assets.
+- **Instant Cached Snapshot Hydration & Parallel Origin Pre-Warming**: Persists the latest live context telemetry & top-5 recent conversations locally (up to 32 KB) so the floating handle and BottomSheet hydrate instantly on cold start before live RPCs settle; pre-warms `GeckoSession` on startup for your last remote machine (`/r/...`, excluding transient `?p=onboarding` / `login` redirects), injects `document_start` `<link rel="preconnect">` hints, and fires parallel non-blocking connection warmups to `antigravity.google.com`, `antigravity.static.usercontent.goog`, and `www.gstatic.com`.
+- **Background Warm Keep-Alive & 45s HTTP/2 Heartbeat (`后台常驻秒开`)**: Enabled by default via an optional foreground service (`KeepAliveService`) with a silent low-priority notification and a one-tap **Stop Keep-Alive (`停止保活`)** action, paired with a `45s` HTTP/2 keep-alive heartbeat (`KEEP_ALIVE_HEARTBEAT`) to keep TLS/HTTP connections warm while active and online.
+- **Network Switch, Instance Timeout & Error Fallback**: Listens to Android `ConnectivityManager.NetworkCallback` to soft-wake, re-warm origins, and recover after Wi-Fi/5G/VPN switches; surfaces a non-blocking quick-reconnect banner if an outer instance handshake exceeds `18s`, shows a localized Chinese fallback screen on network/proxy/SSL errors (`onLoadError`), and protects `onCrash`/`onKill` recovery with a 3-in-30s circuit breaker.
 - **Foreground Wake & Precision Stall Detector**: Keeps the primary session at `PRIORITY_HIGH`, dispatches `online` / `focus` / `visibilitychange` on return from background, and watches only the inner workspace iframe (`4.5s–6.5s` adaptive window) while a task is actively running (`Working` / `执行中`). Cancels immediately on user interaction or route changes; if genuinely stalled without an unsent draft, re-syncs without bypassing fresh static caches.
 
 ---
@@ -73,14 +76,16 @@ flowchart LR
 ## Quick Start
 
 ### Option A: Install Prebuilt APK (Recommended)
-1. Download `antigravity-remote-android-v1.1.1-arm64-v8a-debug.apk` from [**GitHub Releases**](https://github.com/schau0826-crypto/antigravity-remote-android/releases) and install it on your Android phone (Android 8.0+, `arm64-v8a`).
+1. Download `antigravity-remote-android-v1.3.0-arm64-v8a-debug.apk` from [**GitHub Releases**](https://github.com/schau0826-crypto/antigravity-remote-android/releases) and install it on your Android phone (Android 8.0+, `arm64-v8a`).
 2. On your computer, enable Antigravity Remote Control (and enable **Keep computer awake** if monitoring long tasks):
    - **Desktop App**: Open **Antigravity Desktop** → **Settings** → enable **Remote Control**, or
    - **CLI**: Run:
      ```bash
      agy remote-control start
      ```
-3. Ensure your phone can reach `antigravity.google.com` and `accounts.google.com`, open **Antigravity 远程**, and sign in with your Google account once. On MIUI / HyperOS / ColorOS phones, set battery saver to **No restrictions (无限制)** for both **Antigravity 远程** and your VPN app so background/lockscreen doesn't tear down active TCP sockets.
+3. Ensure your phone can reach `antigravity.google.com` and `accounts.google.com`, open **Antigravity 远程**, and sign in with your Google account once.
+   - **Low-Latency Proxy Tip**: If you use a proxy/VPN, route `antigravity.google.com`, `*.usercontent.goog`, `www.gstatic.com`, and `accounts.google.com` through the same low-latency node/rule group for faster initial TLS handshakes and static bundle loading.
+   - **Battery Optimization**: On MIUI / HyperOS / ColorOS phones, set battery saver to **No restrictions (无限制)** for both **Antigravity 远程** and your VPN app so background/lockscreen doesn't tear down active TCP sockets (you can also toggle **后台常驻秒开** in Settings or tap **停止保活** directly from the status bar notification).
 
 ### Customizing Translations (No Rebuild Required)
 Tap the **right-edge floating handle** → **更多设置 (Settings)** → **自定义汉化词典 (Custom Dictionary JSON)** and enter any key-value overrides:
@@ -113,7 +118,7 @@ sdk.dir=/path/to/your/Android/sdk
 ### 2. Run Tests & Build APK
 
 ```bash
-# Run WebExtension JS unit tests (30 tests)
+# Run WebExtension JS unit tests
 node --test tests/i18n.test.mjs
 
 # Run Android JVM unit tests & build arm64-v8a Debug APK

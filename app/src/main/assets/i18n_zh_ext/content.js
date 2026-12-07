@@ -16,6 +16,9 @@
   const STATS_THROTTLE_MS = 1200;
   const STALL_WATCH_BASE_MS = 4500;
   const STALL_WATCH_SLOW_NET_MS = 6500;
+  const SNAPSHOT_CACHE_MAX_AGE_MS = 3500;
+  const SNAPSHOT_ACTIVE_POLL_MS = 3000;
+  const SNAPSHOT_IDLE_POLL_MS = 6000;
   const RUNNING_TEXT_REGEX =
     /^(?:Working|执行中|工作中|Thinking|思考中|Running|运行中|Generating|生成中|Connecting|正在连接|Reconnecting|正在重连)(?=$|[\s.,:：!！…·()（）])/i;
   const INNER_CONVERSATION_URL_REGEX = /^https:\/\/[^/]*\.usercontent\.goog\/web\//i;
@@ -35,7 +38,13 @@
   let detachInteractionListeners = null;
   let realStreamMutationCount = 0;
   let lastSnapshotSig = "";
-  let snapshotIntervalId = null;
+  let lastSnapshot = null;
+  let lastSnapshotAt = 0;
+  let snapshotPollTimer = null;
+  let snapshotInitTimers = [];
+  let snapshotPollingStarted = false;
+  let resumeTranslateIdleId = null;
+  let isUnloaded = false;
   let switchRefreshTimers = [];
 
   const translator = TRANSLATOR_LIB.createTranslator({
@@ -187,6 +196,27 @@
   }
 
   function hasRunningIndicator() {
+    if (
+      SESSION_PROBE &&
+      isInnerConversationFrame() &&
+      lastSnapshot &&
+      Date.now() - lastSnapshotAt <= SNAPSHOT_CACHE_MAX_AGE_MS
+    ) {
+      const ctx = lastSnapshot.context;
+      const meta = lastSnapshot.probeMeta;
+      if (ctx && ctx.status === "running") {
+        return true;
+      }
+      if (
+        ctx &&
+        (ctx.status === "idle" || ctx.status === "waiting" || ctx.status === "error") &&
+        meta &&
+        (meta.hasStore || meta.hasAsp)
+      ) {
+        return false;
+      }
+    }
+
     const stopControls = queryAllSafe(
       'button[aria-label*="Stop" i], button[aria-label*="停止"], [role="button"][aria-label*="Stop" i], [role="button"][aria-label*="停止"]'
     );
@@ -421,6 +451,34 @@
     return `${snapshot.currentConversationId || ""}#${ctxSig}#${convs}#${metaSig}`;
   }
 
+  function getSnapshotPollDelayMs() {
+    const st = lastSnapshot && lastSnapshot.context ? lastSnapshot.context.status : "";
+    return st === "running" || st === "waiting" ? SNAPSHOT_ACTIVE_POLL_MS : SNAPSHOT_IDLE_POLL_MS;
+  }
+
+  function scheduleNextSnapshotPoll() {
+    if (isUnloaded || !SESSION_PROBE || !isInnerConversationFrame()) {
+      return;
+    }
+    if (snapshotPollTimer !== null) {
+      clearTimeout(snapshotPollTimer);
+      snapshotPollTimer = null;
+    }
+    snapshotPollTimer = setTimeout(() => {
+      snapshotPollTimer = null;
+      if (isUnloaded) {
+        return;
+      }
+      if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+        pushSessionSnapshot(false);
+      }
+      scheduleNextSnapshotPoll();
+    }, getSnapshotPollDelayMs());
+    if (snapshotPollTimer && typeof snapshotPollTimer.unref === "function") {
+      snapshotPollTimer.unref();
+    }
+  }
+
   function pushSessionSnapshot(force) {
     if (!SESSION_PROBE || !isInnerConversationFrame()) {
       return;
@@ -434,6 +492,14 @@
     if (!snapshot) {
       return;
     }
+    const prevDelay = getSnapshotPollDelayMs();
+    lastSnapshot = snapshot;
+    lastSnapshotAt = Date.now();
+    const nextDelay = getSnapshotPollDelayMs();
+    if (snapshotPollingStarted && prevDelay !== nextDelay) {
+      scheduleNextSnapshotPoll();
+    }
+
     const sig = buildSnapshotSignature(snapshot);
     if (!force && sig === lastSnapshotSig) {
       return;
@@ -453,22 +519,31 @@
     }
   }
 
+  const INITIAL_SNAPSHOT_PROBE_DELAYS_MS = [300, 700, 1300, 2200];
+
   function startSnapshotPolling() {
-    if (!SESSION_PROBE || !isInnerConversationFrame()) {
+    if (isUnloaded || !SESSION_PROBE || !isInnerConversationFrame()) {
       return;
     }
-    pushSessionSnapshot(true);
-    setTimeout(() => {
-      pushSessionSnapshot(true);
-    }, 1500);
-    if (snapshotIntervalId === null && typeof setInterval === "function") {
-      snapshotIntervalId = setInterval(() => {
-        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-          return;
-        }
-        pushSessionSnapshot(false);
-      }, 3000);
+    for (let i = 0; i < snapshotInitTimers.length; i++) {
+      clearTimeout(snapshotInitTimers[i]);
     }
+    snapshotInitTimers = [];
+    snapshotPollingStarted = true;
+
+    pushSessionSnapshot(true);
+    for (let i = 0; i < INITIAL_SNAPSHOT_PROBE_DELAYS_MS.length; i++) {
+      const timer = setTimeout(() => {
+        if (!isUnloaded) {
+          pushSessionSnapshot(true);
+        }
+      }, INITIAL_SNAPSHOT_PROBE_DELAYS_MS[i]);
+      if (timer && typeof timer.unref === "function") {
+        timer.unref();
+      }
+      snapshotInitTimers.push(timer);
+    }
+    scheduleNextSnapshotPoll();
   }
 
   async function handleSwitchConversation(msg) {
@@ -528,6 +603,30 @@
     }
   }
 
+  function cancelPendingResumeTranslate() {
+    if (resumeTranslateIdleId === null) {
+      return;
+    }
+    try {
+      if (rootScope && typeof rootScope.cancelIdleCallback === "function") {
+        rootScope.cancelIdleCallback(resumeTranslateIdleId);
+      } else if (typeof cancelIdleCallback === "function") {
+        cancelIdleCallback(resumeTranslateIdleId);
+      }
+    } catch (_err) {
+      // Ignore
+    }
+    resumeTranslateIdleId = null;
+  }
+
+  function runResumeTranslate() {
+    if (isUnloaded || !currentConfig.enabled) {
+      return;
+    }
+    const stats = translator.translateTree(document);
+    reportStats(stats.translatedCount, false);
+  }
+
   function handleAppResumed(msg) {
     const backgroundMs = Number.isFinite(Number(msg?.backgroundMs))
       ? Math.max(0, Math.floor(Number(msg.backgroundMs)))
@@ -536,8 +635,25 @@
     dispatchWakeEvents();
 
     if (currentConfig.enabled) {
-      const stats = translator.translateTree(document);
-      reportStats(stats.translatedCount, false);
+      cancelPendingResumeTranslate();
+      const useScopeRic = rootScope && typeof rootScope.requestIdleCallback === "function";
+      const useGlobalRic = !useScopeRic && typeof requestIdleCallback === "function";
+      if (useScopeRic || useGlobalRic) {
+        try {
+          const cb = () => {
+            resumeTranslateIdleId = null;
+            runResumeTranslate();
+          };
+          resumeTranslateIdleId = useScopeRic
+            ? rootScope.requestIdleCallback(cb, { timeout: 250 })
+            : requestIdleCallback(cb, { timeout: 250 });
+        } catch (_err) {
+          resumeTranslateIdleId = null;
+          runResumeTranslate();
+        }
+      } else {
+        runResumeTranslate();
+      }
     }
 
     if (isInnerConversationFrame()) {
@@ -608,10 +724,21 @@
   }
 
   function handleFrameUnload() {
+    isUnloaded = true;
+    snapshotPollingStarted = false;
     stopStallWatch();
-    if (snapshotIntervalId !== null && typeof clearInterval === "function") {
-      clearInterval(snapshotIntervalId);
-      snapshotIntervalId = null;
+    cancelPendingResumeTranslate();
+    if (pendingStatsTimer !== null) {
+      clearTimeout(pendingStatsTimer);
+      pendingStatsTimer = null;
+    }
+    for (let i = 0; i < snapshotInitTimers.length; i++) {
+      clearTimeout(snapshotInitTimers[i]);
+    }
+    snapshotInitTimers = [];
+    if (snapshotPollTimer !== null) {
+      clearTimeout(snapshotPollTimer);
+      snapshotPollTimer = null;
     }
     for (let i = 0; i < switchRefreshTimers.length; i++) {
       clearTimeout(switchRefreshTimers[i]);

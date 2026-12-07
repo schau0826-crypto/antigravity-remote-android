@@ -4,7 +4,7 @@
 
 [![Platform](https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3DDC84?logo=android&logoColor=white)](https://developer.android.com/)
 [![Engine](https://img.shields.io/badge/GeckoView-160-FF7139?logo=firefox&logoColor=white)](https://mozilla.github.io/geckoview/)
-[![Extension](https://img.shields.io/badge/i18n-%E5%86%85%E7%BD%AE%E4%B8%AD%E6%96%87%E6%8F%92%E4%BB%B6%20v1.1.1-2563EB)](#2-%E5%86%85%E7%BD%AE%E4%B8%AD%E6%96%87%E6%B1%89%E5%8C%96%E6%8F%92%E4%BB%B6)
+[![Extension](https://img.shields.io/badge/i18n-%E5%86%85%E7%BD%AE%E4%B8%AD%E6%96%87%E6%8F%92%E4%BB%B6%20v1.3.0-2563EB)](#2-%E5%86%85%E7%BD%AE%E4%B8%AD%E6%96%87%E6%B1%89%E5%8C%96%E6%8F%92%E4%BB%B6)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 基于 **Mozilla GeckoView 160 + 内置 WebExtension** 打造的 Google Antigravity Remote 非官方开源安卓客户端。专为解决手机浏览器使用官方 Remote Control 网页端时的痛点而设计：免重复登录、Google 地区验证不跳出浏览器、内置无损切换的中文界面、全屏沉浸交互，以及退后台切回后运行中会话自动续流。
@@ -20,7 +20,7 @@
 | 每次重开网页都要重新登录、普通 `WebView` 报错 | 使用标准 Firefox 内核 **GeckoView 160** 与持久化 Profile，原生支持 Google OAuth 而不触发 `403 disallowed_useragent`，登录态长期保留。 |
 | Google 二次验证 / 地区 SSO 重定向会跳到系统浏览器 | 完整覆盖 `accounts.google.com.hk`、`google.co.jp` 等地区域名与 `SetSID` 跳转链，同时提供应用内弹窗叠加视图完成 OAuth 授权。 |
 | 官方界面纯英文、移动端无定制快捷操作 | 内置 **WebExtension (`ag-remote-zh@agremote.local`)**，同时汉化外层外壳与内嵌对话 iframe，不破坏代码块与图标，支持一键无损切换回英文。 |
-| 每次冷启动慢、退回后台切回来运行中的对话会断流卡死 | 启动预热 + 自动直达上次连接设备；主页返回采用后台保活（`moveTaskToBack`）；切回前台自动唤醒并检测断流，无未发送草稿时自动热同步最新进展。 |
+| 每次冷启动慢、退回后台切回来运行中的对话会断流卡死 | 启动预热 + 版本化静态资源（`200`/`304`）强缓存 + `512 MB` 磁盘与 JS 字节码缓存 + 秒显缓存快照；支持**后台常驻秒开**与 `45s` HTTP/2 心跳保活，切回前台自动唤醒并检测断流，无未发草稿时自动热同步。 |
 
 ---
 
@@ -48,13 +48,13 @@
 - **完整系统能力接入**：支持文件上传选择器（SAF）、对话附件直存系统「下载」目录（`onExternalResponse`）、Web 通知转发、屏幕常亮开关及 `https://antigravity.google.com/*` 深链直达。
 - **默认隐私与安全加固**：全量启用 HTTPS 网络安全策略（仅允许本机回环 `127.0.0.1`/`localhost`）、禁用系统备份（`allowBackup="false"` 保护 Google 登录 Cookie）、并对外部 `intent://` 跳转做组件与权限裁剪。
 
-### 4. 加载提速、切网自愈与断流恢复
-- **冷启动预热、防地址污染与网络精简**：在 `AntigravityApp.onCreate()` 预先加载上次连接的远程实例（`/r/...`，自动屏蔽 `?p=onboarding`/`login` 临时引导页以防污染），关闭 GeckoView 后台跟踪拦截/安全浏览同步与 DoH 探测以减少蜂窝网络 + VPN 下的连接争抢，并通过 `document_start` 提前 `preconnect` 静态 iframe 域名。
-- **切网重连、超时提醒与崩溃熔断**：监听 Android `ConnectivityManager.NetworkCallback`，在 Wi-Fi/5G/VPN 切换后自动软唤醒或重载恢复；外层「正在连接到 instance...」超过 `18s` 自动弹出非阻塞重连条，断网/代理拒绝/证书异常提供中文引导兜底页（`onLoadError`），渲染进程连续崩溃（30 秒超过 3 次）自动熔断防死循环。
-- **退后台保活与精准断流恢复**：
-  - 保持主会话 `PRIORITY_HIGH` 优先级，主页按返回键调用 `moveTaskToBack(true)` 常驻后台，再次打开瞬时恢复；
-  - 切回前台时向页面与 iframe 派发 `online` / `focus` / `visibilitychange` 软唤醒信号，仅在真实内层对话 iframe 且任务确实运行中（`Working` / `执行中`）时按网络状况自适应监控 `4.5s~6.5s`（交互或切路由立即取消），杜绝外层页面与空闲对话误触发整页刷新；
-  - 确认运行中对话断流且无草稿时保留本地缓存重连；**若检测到输入框存在未发送文字，则只弹提示绝不覆盖草稿**。
+### 4. 极速加载、缓存优化、后台保活与断流恢复
+- **版本化不可变静态资源缓存（`200` / `304` 统一改写）**：内置 `webRequest.onHeadersReceived` 缓存策略（`perf_cache.js`），为带语义化版本号路径的静态资源（`antigravity.static.usercontent.goog/web/<semver>/...` 的 JS/CSS/字体/图标/Wasm）在 `200` 与 `304` 响应下均注入 `immutable`（1 年强缓存），为版本化 HTML 注入 24 小时缓存；对包含 `Set-Cookie`、登录鉴权、`antigravity.google.com` 及非缓存状态响应严格透传。
+- **512 MB 大容量缓存、遥测屏蔽与单内容进程调优**：通过 `GeckoPerfConfig`（`geckoview-perf-config.yaml`）启用 JS 字节码缓存、`512 MB` 磁盘缓存（单文件上限 `128 MB` 以完整容纳大型脚本字节码）、预读分片与 `64 MB` 内存缓存，关闭 RCWN、配置 `0ms` 首绘延迟与单内容进程（`fission.autostart: false`、`dom.ipc.processPrelaunch.enabled: false`、`dom.ipc.processCount: 1`），关闭 HTTP/3 同时保留 IPv6 兼容移动网络与代理环境；同时屏蔽非关键遥测上报（`csp.withgoogle.com`、`play.google.com/log` 及 `cspreport`/`web-reports`），绝不影响 `/r/...`、`batchexecute`、登录鉴权与工作区资源。
+- **冷启动缓存快照秒显与并行域名预热**：本地持久化最近一次实时上下文指标与前 5 个活跃会话快照（32 KB 上限），冷启动立即先行渲染悬浮角标与快捷面板，无需等待 RPC 就绪；`AntigravityApp.onCreate()` 自动预热上次连接的远程实例（`/r/...`，屏蔽 `?p=onboarding`/`login` 临时页），注入 `document_start` `<link rel="preconnect">`，并并行预热 `antigravity.google.com`、`antigravity.static.usercontent.goog` 与 `www.gstatic.com` 连接。
+- **后台常驻秒开与 45s HTTP/2 心跳保活**：在「更多设置」提供 **后台常驻秒开**（默认开启），通过静音低优先级状态栏通知与 `45s` 周期 HTTP/2 轻量心跳（`KEEP_ALIVE_HEARTBEAT`）维持连接温热，切回工作区免重载秒开；通知栏自带 **停止保活** 按钮，可随时一键关闭并同步停用后台心跳。
+- **切网重连、超时提醒与崩溃熔断**：监听 Android `ConnectivityManager.NetworkCallback`，在 Wi-Fi/5G/VPN 切换后自动软唤醒、重新预热域名并恢复页面；外层「正在连接到 instance...」超过 `18s` 自动弹出非阻塞重连条，断网/代理拒绝/证书异常提供中文引导兜底页（`onLoadError`），渲染进程连续崩溃（30 秒超过 3 次）自动熔断防死循环。
+- **精准断流恢复**：保持主会话 `PRIORITY_HIGH` 优先级，主页按返回键调用 `moveTaskToBack(true)`；切回前台时派发 `online` / `focus` / `visibilitychange` 软唤醒信号，仅在内层对话 iframe 且任务确实运行中（`Working` / `执行中`）时按网络状况自适应监控 `4.5s~6.5s`（交互或切路由立即取消），确认断流且无草稿时保留本地缓存重连；**若检测到输入框存在未发送文字，则只弹提示绝不覆盖草稿**。
 
 ---
 
@@ -77,14 +77,16 @@ flowchart LR
 ## 快速上手
 
 ### 方式一：直接下载 APK 安装（推荐）
-1. 前往 [**GitHub Releases**](https://github.com/schau0826-crypto/antigravity-remote-android/releases) 下载 `antigravity-remote-android-v1.1.1-arm64-v8a-debug.apk` 并安装到 Android 手机（要求 Android 8.0+，`arm64-v8a` 架构）。
+1. 前往 [**GitHub Releases**](https://github.com/schau0826-crypto/antigravity-remote-android/releases) 下载 `antigravity-remote-android-v1.3.0-arm64-v8a-debug.apk` 并安装到 Android 手机（要求 Android 8.0+，`arm64-v8a` 架构）。
 2. 在你的电脑端开启 Antigravity Remote Control（建议同时在设置里开启 **Keep computer awake** 防止休眠断隧道）：
    - **桌面端**：打开 **Antigravity Desktop** → 进入设置开启 **Remote Control**；
    - **命令行**：在终端执行：
      ```bash
      agy remote-control start
      ```
-3. 确认手机当前网络可正常访问 `antigravity.google.com` 与 `accounts.google.com`，打开 **Antigravity 远程** 完成一次 Google 账号登录即可长期使用。若使用小米（MIUI / HyperOS）等系统，建议把 **Antigravity 远程** 与所用 VPN 应用的省电策略都设为 **「无限制」**，避免锁屏后系统强拆长连接。
+3. 确认手机当前网络可正常访问 `antigravity.google.com` 与 `accounts.google.com`，打开 **Antigravity 远程** 完成一次 Google 账号登录即可长期使用。
+   - **低延迟代理分流建议**：若使用代理/VPN，建议将 `antigravity.google.com`、`*.usercontent.goog`、`www.gstatic.com` 与 `accounts.google.com` 统一走同一条低延迟节点规则，可显著降低 TLS 握手与首包加载耗时。
+   - **省电策略建议**：若使用小米（MIUI / HyperOS）等系统，建议把 **Antigravity 远程** 与所用 VPN 应用的省电策略设为 **「无限制」**，避免锁屏后系统强拆长连接；如需关闭常驻通知，可在设置关闭「后台常驻秒开」或直接在通知栏点击「停止保活」。
 
 ### 自定义汉化词典（无需重新编译）
 点击右侧边缘悬浮条 → **更多设置** → **自定义汉化词典 (JSON 对象)**，填入键值对即可热更新覆盖或扩充词条：
@@ -115,7 +117,7 @@ sdk.dir=/path/to/your/Android/sdk
 ### 2. 运行单测与构建命令
 
 ```bash
-# 运行内置 WebExtension JS 单元测试（30 项）
+# 运行内置 WebExtension JS 单元测试
 node --test tests/i18n.test.mjs
 
 # 运行 Android JVM 单元测试并构建 arm64-v8a Debug APK

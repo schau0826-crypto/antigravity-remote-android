@@ -38,10 +38,21 @@ class ExtensionBridge {
         private set
 
     @Volatile
+    var cacheRewrites: Int = 0
+        private set
+
+    @Volatile
+    var blockedTelemetry: Int = 0
+        private set
+
+    @Volatile
     var onStreamStalledListener: ((hasDraft: Boolean, backgroundMs: Long) -> Unit)? = null
 
     @Volatile
     var onSwitchResultListener: ((requestId: String, cascadeId: String, projectId: String, switched: Boolean) -> Unit)? = null
+
+    @Volatile
+    var onLiveSnapshotJsonListener: ((String) -> Unit)? = null
 
     fun addListener(listener: (BridgeState) -> Unit) {
         listeners.add(listener)
@@ -125,6 +136,59 @@ class ExtensionBridge {
         }
     }
 
+    fun sendWarmupConnections() {
+        mainHandler.post {
+            val port = activePort ?: return@post
+            try {
+                port.postMessage(JSONObject().apply { put("type", "WARMUP_CONNECTIONS") })
+                Log.i(TAG, "Sent WARMUP_CONNECTIONS")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to post WARMUP_CONNECTIONS to native port", t)
+            }
+        }
+    }
+
+    fun sendKeepAliveHeartbeat(enabled: Boolean) {
+        mainHandler.post {
+            val port = activePort ?: return@post
+            try {
+                val payload = JSONObject().apply {
+                    put("type", "KEEP_ALIVE_HEARTBEAT")
+                    put("enabled", enabled)
+                }
+                port.postMessage(payload)
+                Log.i(TAG, "Sent KEEP_ALIVE_HEARTBEAT (enabled=$enabled)")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to post KEEP_ALIVE_HEARTBEAT to native port", t)
+            }
+        }
+    }
+
+    fun restoreCachedSnapshot(rawJson: String?) {
+        if (rawJson.isNullOrBlank()) return
+        val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return
+        val restored = SessionTelemetryParser.parseSnapshot(json).copy(hasStore = false)
+        if (restored.recentConversations.isEmpty() && restored.context == null) {
+            return
+        }
+        val current = latestSnapshot
+        if (current.hasStore || current.recentConversations.isNotEmpty() || current.context != null) {
+            return
+        }
+        latestSnapshot = restored
+        Log.i(
+            TAG,
+            "Restored cached snapshot recents=${restored.recentConversations.size} hasCtx=${restored.context != null}"
+        )
+        mainHandler.post {
+            if (latestSnapshot === restored) {
+                for (listener in snapshotListeners) {
+                    listener(restored)
+                }
+            }
+        }
+    }
+
     fun resetSessionState() {
         val cleared = SessionSnapshot()
         latestSnapshot = cleared
@@ -177,7 +241,7 @@ class ExtensionBridge {
 
         when (json.optString("type")) {
             "READY" -> {
-                val version = json.optString("version", "1.1.1").ifBlank { "1.1.1" }
+                val version = json.optString("version", "1.3.0").ifBlank { "1.3.0" }
                 Log.i(TAG, "WebExtension READY version=$version")
                 updateState { it.copy(connected = true, ready = true, version = version) }
                 if (replyPort != null) {
@@ -192,6 +256,13 @@ class ExtensionBridge {
                 val count = json.optInt("translatedCount", 0).coerceAtLeast(0)
                 Log.i(TAG, "WebExtension STATS translatedCount=$count")
                 updateState { it.copy(translatedCount = count) }
+            }
+            "PERF_STATS" -> {
+                val rewrites = json.optInt("cacheRewrites", 0).coerceAtLeast(0)
+                val blocked = json.optInt("blockedTelemetry", 0).coerceAtLeast(0)
+                cacheRewrites = rewrites
+                blockedTelemetry = blocked
+                Log.i("PerfMetrics", "ext_perf cacheRewrites=$rewrites blockedTelemetry=$blocked")
             }
             "STREAM_STALLED" -> {
                 val hasDraft = json.optBoolean("hasDraft", false)
@@ -219,9 +290,17 @@ class ExtensionBridge {
                     TAG,
                     "WebExtension SESSION_SNAPSHOT recents=${merged.recentConversations.size} hasCtx=${merged.context != null} pct=${merged.context?.contextPct} status=${merged.context?.status} store=${meta?.optBoolean("hasStore")} router=${meta?.optBoolean("hasRouter")} asp=${meta?.optBoolean("hasAsp")} summaries=${meta?.optInt("summaryCount")}"
                 )
+                val liveJson = if (merged.recentConversations.isNotEmpty() || merged.context != null) {
+                    json.toString()
+                } else {
+                    null
+                }
                 mainHandler.post {
                     for (listener in snapshotListeners) {
                         listener(merged)
+                    }
+                    if (liveJson != null) {
+                        onLiveSnapshotJsonListener?.invoke(liveJson)
                     }
                 }
             }

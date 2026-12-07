@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.Editable
 import android.text.TextWatcher
@@ -63,6 +64,7 @@ import org.mozilla.geckoview.WebResponse
 import org.mozilla.geckoview.WebRequestError
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -128,6 +130,11 @@ class MainActivity : AppCompatActivity() {
     private var networkCallbackRegistered = false
     private var lastNetworkSignature: String? = null
     private var wasNetworkLost = false
+    private var loggedFirstFcp = false
+    private var loggedBridgeReady = false
+    private var loggedStoreReady = false
+    private var loggedFirstContent = false
+    private var lastSnapshotSaveElapsedMs = 0L
 
     private val instanceConnectWatchRunnable = Runnable {
         if (
@@ -164,6 +171,7 @@ class MainActivity : AppCompatActivity() {
                 if (!changed) return@post
 
                 app.extensionBridge.sendAppResumed(0L)
+                app.extensionBridge.sendWarmupConnections()
                 val shouldAutoRecover =
                     layoutErrorOverlay.visibility == View.VISIBLE ||
                         (layoutReconnectBanner.visibility == View.VISIBLE && currentSettings.autoReconnectOnResume)
@@ -256,10 +264,28 @@ class MainActivity : AppCompatActivity() {
         }
 
     private val bridgeListener: (BridgeState) -> Unit = { state ->
+        if (state.ready && !loggedBridgeReady) {
+            loggedBridgeReady = true
+            val elapsedMs = elapsedSinceAppStartMs()
+            if (app.lastColdReadyMs == null) {
+                app.lastColdReadyMs = elapsedMs
+            }
+            Log.i(PERF_TAG, "bridge_ready_ms=$elapsedMs version=${state.version ?: "1.3.0"}")
+        }
         updateExtStatusLabel(state)
     }
 
     private val snapshotListener: (SessionSnapshot) -> Unit = { snapshot ->
+        if (snapshot.hasStore && !loggedStoreReady) {
+            loggedStoreReady = true
+            Log.i(PERF_TAG, "store_ready_ms=${elapsedSinceAppStartMs()}")
+        }
+        if (snapshot.hasStore && !loggedFirstContent &&
+            (snapshot.recentConversations.isNotEmpty() || snapshot.context?.contextPct != null)
+        ) {
+            loggedFirstContent = true
+            Log.i(PERF_TAG, "first_content_ms=${elapsedSinceAppStartMs()}")
+        }
         if (snapshot.hasStore || snapshot.recentConversations.isNotEmpty() || snapshot.context != null) {
             cancelInstanceConnectWatch()
             crashRecoveryGuard.reset()
@@ -294,6 +320,13 @@ class MainActivity : AppCompatActivity() {
         app.extensionBridge.onSwitchResultListener = { requestId, cascadeId, projectId, switched ->
             handleSwitchResultFromExtension(requestId, cascadeId, projectId, switched)
         }
+        app.extensionBridge.onLiveSnapshotJsonListener = { rawJson ->
+            val now = SystemClock.elapsedRealtime()
+            if (lastSnapshotSaveElapsedMs == 0L || now - lastSnapshotSaveElapsedMs >= 5_000L) {
+                lastSnapshotSaveElapsedMs = now
+                settingsStore.saveCachedSnapshotJson(rawJson)
+            }
+        }
         app.extensionBridge.updateConfig(currentSettings)
         applyKeepScreenOn(currentSettings.keepScreenOn)
 
@@ -320,7 +353,11 @@ class MainActivity : AppCompatActivity() {
                 if (UrlPolicy.isRememberableRemoteUrl(currentUrl) && !app.extensionBridge.latestSnapshot.hasStore) {
                     armInstanceConnectWatch()
                 }
-                if (prewarmed.firstPaintSeen || prewarmed.pageStopped || prewarmed.progress >= 75) {
+                if (prewarmed.firstPaintSeen && !loggedFirstFcp) {
+                    loggedFirstFcp = true
+                    Log.i(PERF_TAG, "first_fcp_ms=${elapsedSinceAppStartMs()} prewarmed=true")
+                }
+                if (prewarmed.firstPaintSeen || prewarmed.pageStopped || prewarmed.progress >= 55) {
                     dismissLoadingOverlay(immediate = true)
                 }
             }
@@ -342,6 +379,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        currentSettings = settingsStore.load()
+        applyKeepScreenOn(currentSettings.keepScreenOn)
+        KeepAliveService.sync(this, currentSettings.backgroundKeepAlive)
+        app.extensionBridge.sendKeepAliveHeartbeat(currentSettings.backgroundKeepAlive)
         registerNetworkCallback()
         if (::primarySession.isInitialized && primarySession.isOpen) {
             primarySession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
@@ -407,6 +448,7 @@ class MainActivity : AppCompatActivity() {
         downloadExecutor.shutdownNow()
         app.extensionBridge.onStreamStalledListener = null
         app.extensionBridge.onSwitchResultListener = null
+        app.extensionBridge.onLiveSnapshotJsonListener = null
         app.extensionBridge.removeListener(bridgeListener)
         app.extensionBridge.removeSnapshotListener(snapshotListener)
         quickMenuSheet?.dismiss()
@@ -630,7 +672,7 @@ class MainActivity : AppCompatActivity() {
         }
         loadingOverlay.animate()
             .alpha(0f)
-            .setDuration(180L)
+            .setDuration(80L)
             .withEndAction {
                 loadingOverlay.visibility = View.GONE
                 loadingOverlay.alpha = 1f
@@ -1294,6 +1336,10 @@ class MainActivity : AppCompatActivity() {
         return object : ContentDelegate {
             override fun onFirstContentfulPaint(session: GeckoSession) {
                 if (!isPopup && primaryHasNonBlankLocation) {
+                    if (!loggedFirstFcp) {
+                        loggedFirstFcp = true
+                        Log.i(PERF_TAG, "first_fcp_ms=${elapsedSinceAppStartMs()}")
+                    }
                     dismissLoadingOverlay()
                     hideErrorOverlay()
                 }
@@ -1350,7 +1396,7 @@ class MainActivity : AppCompatActivity() {
                 if (!isPopup) {
                     pageProgress.visibility = if (progress >= 100) View.GONE else View.VISIBLE
                     pageProgress.progress = progress.coerceIn(0, 100)
-                    if (primaryHasNonBlankLocation && progress >= 75) {
+                    if (primaryHasNonBlankLocation && progress >= 55) {
                         dismissLoadingOverlay()
                     }
                 }
@@ -1847,6 +1893,7 @@ class MainActivity : AppCompatActivity() {
         val switchKeepAwake = view.findViewById<SwitchCompat>(R.id.switch_keep_awake)
         val switchRememberRemote = view.findViewById<SwitchCompat>(R.id.switch_remember_remote)
         val switchAutoReconnect = view.findViewById<SwitchCompat>(R.id.switch_auto_reconnect)
+        val switchKeepAlive = view.findViewById<SwitchCompat>(R.id.switch_keep_alive)
         val etCustomDict = view.findViewById<EditText>(R.id.et_custom_dict)
         val btnFormatJson = view.findViewById<TextView>(R.id.btn_format_json)
         val tvDictValidation = view.findViewById<TextView>(R.id.tv_dict_validation)
@@ -1861,6 +1908,7 @@ class MainActivity : AppCompatActivity() {
         switchKeepAwake.isChecked = currentSettings.keepScreenOn
         switchRememberRemote.isChecked = currentSettings.rememberLastRemote
         switchAutoReconnect.isChecked = currentSettings.autoReconnectOnResume
+        switchKeepAlive.isChecked = currentSettings.backgroundKeepAlive
         etCustomDict.setText(currentSettings.customDictJson)
 
         val dialog = MaterialAlertDialogBuilder(this)
@@ -1927,12 +1975,15 @@ class MainActivity : AppCompatActivity() {
                         keepScreenOn = switchKeepAwake.isChecked,
                         rememberLastRemote = switchRememberRemote.isChecked,
                         autoReconnectOnResume = switchAutoReconnect.isChecked,
+                        backgroundKeepAlive = switchKeepAlive.isChecked,
                         customDictJson = dictResult.normalizedJson,
                         customDict = dictResult.entries
                     )
                 )
                 currentSettings = updated
                 applyKeepScreenOn(updated.keepScreenOn)
+                KeepAliveService.sync(this, updated.backgroundKeepAlive)
+                app.extensionBridge.sendKeepAliveHeartbeat(updated.backgroundKeepAlive)
                 app.extensionBridge.updateConfig(updated)
 
                 if (updated.desktopMode != previous.desktopMode) {
@@ -1959,14 +2010,21 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    private fun elapsedSinceAppStartMs(): Long {
+        return (SystemClock.elapsedRealtime() - app.appStartElapsedMs).coerceAtLeast(0L)
+    }
+
     private fun updateExtStatusLabel(state: BridgeState) {
+        val coldReadySuffix = app.lastColdReadyMs?.let { ms ->
+            String.format(Locale.US, " · 首载 %.1fs", ms / 1000.0)
+        }.orEmpty()
         val text = when {
-            state.ready -> "汉化已就绪 v${state.version ?: "1.1.1"} · 已译 ${state.translatedCount} 处"
+            state.ready -> "汉化已就绪 v${state.version ?: "1.3.0"} · 已译 ${state.translatedCount} 处$coldReadySuffix"
             state.connected -> "汉化插件：已连接，初始化中..."
             else -> "汉化插件：等待端口连接..."
         }
         settingsExtStatusView?.text = "插件状态：$text"
-        sheetStatusView?.text = if (currentSettings.i18nEnabled) text else "英文原版 · 插件已就绪"
+        sheetStatusView?.text = if (currentSettings.i18nEnabled) text else "英文原版 · 插件已就绪$coldReadySuffix"
     }
 
     private fun applyKeepScreenOn(keepOn: Boolean) {
@@ -2073,5 +2131,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "MainActivity"
+        private const val PERF_TAG = "PerfMetrics"
     }
 }

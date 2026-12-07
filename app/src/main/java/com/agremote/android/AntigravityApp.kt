@@ -9,6 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -18,6 +21,7 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
+import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebNotification
 import org.mozilla.geckoview.WebNotificationDelegate
@@ -33,6 +37,11 @@ data class PrewarmedSession(
 )
 
 class AntigravityApp : Application() {
+    val appStartElapsedMs: Long = SystemClock.elapsedRealtime()
+
+    @Volatile
+    var lastColdReadyMs: Long? = null
+
     val settingsStore: SettingsStore by lazy { SettingsStore(this) }
     val extensionBridge: ExtensionBridge by lazy { ExtensionBridge() }
 
@@ -61,7 +70,30 @@ class AntigravityApp : Application() {
         val settings = settingsStore.load()
         extensionBridge.updateConfig(settings)
         val runtime = ensureRuntime()
-        prewarmStartupSession(runtime, settings)
+        extensionBridge.restoreCachedSnapshot(settingsStore.loadCachedSnapshotJson())
+        if (settingsStore.getCacheSchemaVersion() < CACHE_SCHEMA_VERSION) {
+            Log.i(TAG, "Compacting stale caches for schema v$CACHE_SCHEMA_VERSION")
+            val mainHandler = Handler(Looper.getMainLooper())
+            val launchPrewarm = {
+                settingsStore.setCacheSchemaVersion(CACHE_SCHEMA_VERSION)
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    prewarmStartupSession(runtime, settings)
+                } else {
+                    mainHandler.post { prewarmStartupSession(runtime, settings) }
+                }
+            }
+            runtime.storageController
+                .clearData(StorageController.ClearFlags.ALL_CACHES)
+                .accept(
+                    { launchPrewarm() },
+                    { err ->
+                        Log.w(TAG, "One-time cache compaction failed; continuing startup", err)
+                        launchPrewarm()
+                    }
+                )
+        } else {
+            prewarmStartupSession(runtime, settings)
+        }
     }
 
     fun ensureRuntime(): GeckoRuntime {
@@ -77,7 +109,8 @@ class AntigravityApp : Application() {
                 .safeBrowsingRealTimeEnabled(false)
                 .build()
 
-            val runtimeSettings = GeckoRuntimeSettings.Builder()
+            val perfConfigPath = GeckoPerfConfig.ensureConfigFile(this)?.absolutePath
+            val runtimeSettingsBuilder = GeckoRuntimeSettings.Builder()
                 .javaScriptEnabled(true)
                 .webManifest(true)
                 .extensionsWebAPIEnabled(true)
@@ -89,7 +122,12 @@ class AntigravityApp : Application() {
                 .aboutConfigEnabled(false)
                 .trustedRecursiveResolverMode(GeckoRuntimeSettings.TRR_MODE_OFF)
                 .contentBlocking(contentBlocking)
-                .build()
+                .fissionEnabled(false)
+                .extensionsProcessEnabled(false)
+            if (!perfConfigPath.isNullOrBlank()) {
+                runtimeSettingsBuilder.configFilePath(perfConfigPath)
+            }
+            val runtimeSettings = runtimeSettingsBuilder.build()
 
             // Persistent default profile (never private mode) so Google login & cookies survive restarts.
             val runtime = GeckoRuntime.create(this, runtimeSettings)
@@ -209,6 +247,7 @@ class AntigravityApp : Application() {
             description = "来自 Antigravity Remote 网页的任务状态与审批通知"
         }
         manager.createNotificationChannel(channel)
+        KeepAliveService.ensureNotificationChannel(this)
     }
 
     private val webNotificationDelegate = object : WebNotificationDelegate {
@@ -280,5 +319,6 @@ class AntigravityApp : Application() {
     companion object {
         private const val TAG = "AntigravityApp"
         private const val NOTIFICATION_CHANNEL_ID = "ag_remote_alerts"
+        private const val CACHE_SCHEMA_VERSION = 3
     }
 }

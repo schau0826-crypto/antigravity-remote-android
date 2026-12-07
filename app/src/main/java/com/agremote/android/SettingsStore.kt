@@ -14,7 +14,8 @@ data class AppSettings(
     val rememberLastRemote: Boolean = true,
     val lastRemoteUrl: String? = null,
     val autoReconnectOnResume: Boolean = true,
-    val fabOffsetRatio: Float = 0.62f
+    val fabOffsetRatio: Float = 0.62f,
+    val backgroundKeepAlive: Boolean = true
 )
 
 data class CustomDictParseResult(
@@ -211,9 +212,12 @@ object CustomDictJsonParser {
     }
 }
 
-class SettingsStore(context: Context) {
-    private val prefs: SharedPreferences =
+class SettingsStore internal constructor(
+    private val prefs: SharedPreferences
+) {
+    constructor(context: Context) : this(
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    )
 
     fun load(): AppSettings {
         val homeUrl = UrlPolicy.normalizeHomeUrl(prefs.getString(KEY_HOME_URL, UrlPolicy.DEFAULT_HOME_URL))
@@ -239,7 +243,8 @@ class SettingsStore(context: Context) {
             rememberLastRemote = prefs.getBoolean(KEY_REMEMBER_LAST_REMOTE, true),
             lastRemoteUrl = lastRemoteUrl,
             autoReconnectOnResume = prefs.getBoolean(KEY_AUTO_RECONNECT_ON_RESUME, true),
-            fabOffsetRatio = prefs.getFloat(KEY_FAB_OFFSET_RATIO, 0.62f).coerceIn(0.15f, 0.85f)
+            fabOffsetRatio = prefs.getFloat(KEY_FAB_OFFSET_RATIO, 0.62f).coerceIn(0.15f, 0.85f),
+            backgroundKeepAlive = prefs.getBoolean(KEY_BACKGROUND_KEEP_ALIVE, true)
         )
     }
 
@@ -261,6 +266,7 @@ class SettingsStore(context: Context) {
             .putString(KEY_LAST_REMOTE_URL, validLastRemote)
             .putBoolean(KEY_AUTO_RECONNECT_ON_RESUME, settings.autoReconnectOnResume)
             .putFloat(KEY_FAB_OFFSET_RATIO, clampedRatio)
+            .putBoolean(KEY_BACKGROUND_KEEP_ALIVE, settings.backgroundKeepAlive)
             .apply()
         return settings.copy(
             homeUrl = normalizedUrl,
@@ -295,6 +301,33 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_TOOLBAR_COLLAPSED, collapsed).apply()
     }
 
+    fun setBackgroundKeepAlive(enabled: Boolean): AppSettings {
+        prefs.edit().putBoolean(KEY_BACKGROUND_KEEP_ALIVE, enabled).apply()
+        return load()
+    }
+
+    fun getCacheSchemaVersion(): Int = prefs.getInt(KEY_CACHE_SCHEMA_VERSION, 0)
+
+    fun setCacheSchemaVersion(version: Int) {
+        prefs.edit().putInt(KEY_CACHE_SCHEMA_VERSION, version).apply()
+    }
+
+    fun loadCachedSnapshotJson(): String? {
+        val raw = prefs.getString(KEY_CACHED_SNAPSHOT_JSON, null) ?: return null
+        return if (raw.isBlank() || raw.length > MAX_CACHED_SNAPSHOT_CHARS) null else raw
+    }
+
+    fun saveCachedSnapshotJson(rawJson: String?) {
+        if (rawJson.isNullOrBlank() || rawJson.length > MAX_CACHED_SNAPSHOT_CHARS) {
+            return
+        }
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_CACHED_SNAPSHOT_CHARS) {
+            return
+        }
+        prefs.edit().putString(KEY_CACHED_SNAPSHOT_JSON, trimmed).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "ag_remote_settings"
         private const val KEY_HOME_URL = "home_url"
@@ -307,6 +340,10 @@ class SettingsStore(context: Context) {
         private const val KEY_LAST_REMOTE_URL = "last_remote_url"
         private const val KEY_AUTO_RECONNECT_ON_RESUME = "auto_reconnect_on_resume"
         private const val KEY_FAB_OFFSET_RATIO = "fab_offset_ratio"
+        private const val KEY_BACKGROUND_KEEP_ALIVE = "background_keep_alive"
+        private const val KEY_CACHE_SCHEMA_VERSION = "cache_schema_version"
+        private const val KEY_CACHED_SNAPSHOT_JSON = "cached_snapshot_json"
+        private const val MAX_CACHED_SNAPSHOT_CHARS = 32_768
 
         fun parseCustomDictJson(raw: String?): CustomDictParseResult =
             CustomDictJsonParser.parse(raw)

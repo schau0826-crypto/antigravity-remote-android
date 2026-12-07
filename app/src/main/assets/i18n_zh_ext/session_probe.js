@@ -3,6 +3,7 @@
 
   const USER_CANCEL_REGEX =
     /(?:\bcontext\s+canceled\b|\bcancell?ed\s+by\s+user\b|\baborted\s+by\s+user\b|\buser\s+cancell?ed\b)/i;
+  let providerCache = typeof WeakMap === "function" ? new WeakMap() : null;
 
   function unwrap(obj) {
     try {
@@ -228,7 +229,30 @@
     return Boolean(found.store && found.storeHasSummaries && found.router && found.trajectoriesCtx);
   }
 
-  function discoverProviders(doc) {
+  function isCachedProviderAlive(entry) {
+    return Boolean(
+      entry &&
+        entry.rootEl &&
+        entry.rootEl.isConnected !== false &&
+        entry.store &&
+        typeof entry.store.getState === "function" &&
+        entry.router &&
+        typeof entry.router.navigate === "function"
+    );
+  }
+
+  function clearProviderCache(doc) {
+    if (!providerCache) {
+      return false;
+    }
+    if (doc) {
+      return providerCache.delete(doc);
+    }
+    providerCache = typeof WeakMap === "function" ? new WeakMap() : null;
+    return true;
+  }
+
+  function discoverProvidersInternal(doc) {
     const found = {
       store: null,
       storeHasSummaries: false,
@@ -236,7 +260,7 @@
       trajectoriesCtx: null
     };
     if (!doc) {
-      return { store: null, router: null, trajectoriesCtx: null };
+      return { store: null, router: null, trajectoriesCtx: null, rootEl: null };
     }
 
     let rootEl = null;
@@ -327,8 +351,39 @@
     return {
       store: found.store,
       router: found.router,
-      trajectoriesCtx: found.trajectoriesCtx
+      trajectoriesCtx: found.trajectoriesCtx,
+      rootEl
     };
+  }
+
+  function discoverProviders(doc) {
+    const res = discoverProvidersInternal(doc);
+    return {
+      store: res.store,
+      router: res.router,
+      trajectoriesCtx: res.trajectoriesCtx
+    };
+  }
+
+  function resolveProviders(doc) {
+    if (!doc) {
+      return { store: null, router: null, trajectoriesCtx: null };
+    }
+    if (providerCache) {
+      const cached = providerCache.get(doc);
+      if (isCachedProviderAlive(cached)) {
+        return cached;
+      }
+    }
+    const discovered = discoverProvidersInternal(doc);
+    if (providerCache) {
+      if (isCachedProviderAlive(discovered)) {
+        providerCache.set(doc, discovered);
+      } else {
+        providerCache.delete(doc);
+      }
+    }
+    return discovered;
   }
 
   function findAgentStateProvider(doc, currentCid, trajectoriesCtx) {
@@ -730,13 +785,14 @@
   function collectSnapshot(doc, scope) {
     const activeDoc = doc || (typeof document !== "undefined" ? document : null);
     const activeScope = scope || rootScope;
-    const providers = discoverProviders(activeDoc);
+    const providers = resolveProviders(activeDoc);
     let reduxState = null;
     if (providers.store && typeof providers.store.getState === "function") {
       try {
         reduxState = providers.store.getState();
       } catch (_err) {
         reduxState = null;
+        clearProviderCache(activeDoc);
       }
     }
 
@@ -885,7 +941,7 @@
     }
     const activeDoc = doc || (typeof document !== "undefined" ? document : null);
     const activeScope = scope || rootScope;
-    const providers = discoverProviders(activeDoc);
+    const providers = resolveProviders(activeDoc);
 
     if (providers.router && typeof providers.router.navigate === "function") {
       try {
@@ -916,7 +972,7 @@
     }
     const activeDoc = doc || (typeof document !== "undefined" ? document : null);
     const activeScope = scope || rootScope;
-    const providers = discoverProviders(activeDoc);
+    const providers = resolveProviders(activeDoc);
     let routerError = "";
 
     if (providers.router && typeof providers.router.navigate === "function") {
@@ -982,7 +1038,8 @@
     extractContextTelemetry,
     parseProtoTimestampMs,
     extractWorkspaceShortName,
-    discoverProviders
+    discoverProviders,
+    clearProviderCache
   };
 
   if (rootScope && typeof rootScope === "object") {

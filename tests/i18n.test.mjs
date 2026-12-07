@@ -248,7 +248,7 @@ test("manifest.json follows MV2 GeckoView built-in WebExtension contract", () =>
   const manifest = JSON.parse(manifestRaw);
 
   assert.equal(manifest.manifest_version, 2);
-  assert.equal(manifest.version, "1.1.1");
+  assert.equal(manifest.version, "1.3.0");
   assert.equal(manifest.browser_specific_settings?.gecko?.id, "ag-remote-zh@agremote.local");
 
   for (const perm of [
@@ -257,16 +257,20 @@ test("manifest.json follows MV2 GeckoView built-in WebExtension contract", () =>
     "geckoViewAddons",
     "storage",
     "tabs",
+    "webRequest",
+    "webRequestBlocking",
     "https://antigravity.google.com/*",
     "https://antigravity.google/*",
     "https://*.antigravity.google/*",
     "https://antigravity.static.usercontent.goog/*",
-    "https://*.usercontent.goog/*"
+    "https://*.usercontent.goog/*",
+    "https://csp.withgoogle.com/*",
+    "https://play.google.com/*"
   ]) {
     assert.ok(manifest.permissions.includes(perm), `Missing permission: ${perm}`);
   }
 
-  assert.deepEqual(manifest.background?.scripts, ["background.js"]);
+  assert.deepEqual(manifest.background?.scripts, ["perf_cache.js", "background.js"]);
   assert.equal(manifest.content_scripts.length, 2);
 
   const preconnectCs = manifest.content_scripts[0];
@@ -876,7 +880,7 @@ test("background.js and content.js wire native port READY, CONFIG_UPDATE, and ST
   vm.runInContext(bgSource, bgCtx);
 
   assert.equal(connectedAppId, "ag_remote_i18n");
-  assert.deepEqual(nativeMessagesSent[0], { type: "READY", version: "1.1.1" });
+  assert.deepEqual(nativeMessagesSent[0], { type: "READY", version: "1.3.0" });
 
   // Simulate Android -> Extension CONFIG_UPDATE
   for (const fn of portMessageListeners) {
@@ -2040,4 +2044,765 @@ test("background.js handles FRAME_UNLOAD cleanly and recomputes total translated
   await runtimeListener({ type: "FRAME_UNLOAD" }, { tab: { id: 1 }, frameId: 9 });
   assert.equal(nativeMessages.at(-1).type, "STATS");
   assert.equal(nativeMessages.at(-1).translatedCount, 10);
+});
+
+// ---------------------------------------------------------------------------
+// 13. v1.2.0 Performance Upgrades: perf_cache.js, Provider Cache & Content Polling
+// ---------------------------------------------------------------------------
+test("perf_cache.js classifies and rewrites immutable assets, versioned HTML, Set-Cookie, and passthroughs", () => {
+  const perfSource = fs.readFileSync(path.join(EXT_DIR, "perf_cache.js"), "utf8");
+  const perfSandbox = {
+    globalThis: null,
+    Object, Array, String, Number, Boolean, RegExp, Set, WeakSet, Promise, Date, Math,
+    setTimeout, clearTimeout
+  };
+  perfSandbox.globalThis = perfSandbox;
+  vm.createContext(perfSandbox);
+  vm.runInContext(perfSource, perfSandbox);
+  assert.ok(perfSandbox.AG_PERF_CACHE, "AG_PERF_CACHE should attach to globalThis");
+
+  const perfCache = require(path.join(EXT_DIR, "perf_cache.js"));
+
+  // Immutable JS/CSS/font/wasm assets under semver path
+  for (const assetUrl of [
+    "https://antigravity.static.usercontent.goog/web/2.34.0/assets/index-abc123.js?v=1",
+    "https://antigravity.static.usercontent.goog/web/2.34.0-rc.1+b7/styles/main.css",
+    "https://antigravity.static.usercontent.goog/web/2.34.0/fonts/inter.woff2",
+    "https://antigravity.static.usercontent.goog/web/2.34.0/engine.wasm"
+  ]) {
+    assert.equal(perfCache.classifyCachePolicy(assetUrl, 200, []), "immutable_asset");
+    const rewritten = perfCache.rewriteResponseHeaders(assetUrl, 200, [
+      { name: "Content-Type", value: "application/javascript" },
+      { name: "Cache-Control", value: "private, max-age=0" },
+      { name: "Pragma", value: "no-cache" },
+      { name: "Expires", value: "0" },
+      { name: "Age", value: "42" }
+    ]);
+    assert.equal(rewritten.changed, true);
+    assert.equal(rewritten.policy, "immutable_asset");
+    assert.deepEqual(rewritten.responseHeaders, [
+      { name: "Content-Type", value: "application/javascript" },
+      { name: "Cache-Control", value: "public, max-age=31536000, immutable" }
+    ]);
+  }
+
+  // Versioned HTML entry (/ and /index.html with optional query)
+  for (const htmlUrl of [
+    "https://antigravity.static.usercontent.goog/web/2.34.0/",
+    "https://antigravity.static.usercontent.goog/web/2.34.0/?host=android",
+    "https://antigravity.static.usercontent.goog/web/2.34.0/index.html",
+    "https://antigravity.static.usercontent.goog/web/2.34.0/index.html?v=2"
+  ]) {
+    assert.equal(perfCache.classifyCachePolicy(htmlUrl, 200, []), "versioned_html");
+    const rewritten = perfCache.rewriteResponseHeaders(htmlUrl, 200, [
+      { name: "Content-Type", value: "text/html" },
+      { name: "Pragma", value: "no-cache" },
+      { name: "Expires", value: "Thu, 01 Jan 1970 00:00:00 GMT" },
+      { name: "Age", value: "10" }
+    ]);
+    assert.equal(rewritten.changed, true);
+    assert.equal(rewritten.policy, "versioned_html");
+    assert.deepEqual(rewritten.responseHeaders, [
+      { name: "Content-Type", value: "text/html" },
+      { name: "Cache-Control", value: "public, max-age=86400" }
+    ]);
+  }
+
+  // Set-Cookie guard (case-insensitive)
+  const cookieHeaders = [
+    { name: "Content-Type", value: "application/javascript" },
+    { name: "set-cookie", value: "session=xyz; HttpOnly" }
+  ];
+  const cookieRes = perfCache.rewriteResponseHeaders(
+    "https://antigravity.static.usercontent.goog/web/2.34.0/assets/app.js",
+    200,
+    cookieHeaders
+  );
+  assert.equal(cookieRes.policy, "passthrough");
+  assert.equal(cookieRes.changed, false);
+  assert.deepEqual(cookieRes.responseHeaders, cookieHeaders);
+
+  // 304 revalidation also rewrites Cache-Control for immutable assets and versioned HTML (unless Set-Cookie)
+  const asset304 = perfCache.rewriteResponseHeaders(
+    "https://antigravity.static.usercontent.goog/web/2.34.0/assets/main.js",
+    304,
+    [
+      { name: "ETag", value: "\"abc\"" },
+      { name: "Cache-Control", value: "private, max-age=0" },
+      { name: "Expires", value: "0" }
+    ]
+  );
+  assert.equal(asset304.changed, true);
+  assert.equal(asset304.policy, "immutable_asset");
+  assert.deepEqual(asset304.responseHeaders, [
+    { name: "ETag", value: "\"abc\"" },
+    { name: "Cache-Control", value: "public, max-age=31536000, immutable" }
+  ]);
+
+  const html304 = perfCache.rewriteResponseHeaders(
+    "https://antigravity.static.usercontent.goog/web/2.34.0/",
+    304,
+    [{ name: "Pragma", value: "no-cache" }]
+  );
+  assert.equal(html304.changed, true);
+  assert.equal(html304.policy, "versioned_html");
+  assert.deepEqual(html304.responseHeaders, [
+    { name: "Cache-Control", value: "public, max-age=86400" }
+  ]);
+
+  const cookie304 = perfCache.rewriteResponseHeaders(
+    "https://antigravity.static.usercontent.goog/web/2.34.0/assets/main.js",
+    304,
+    [{ name: "Set-Cookie", value: "sid=abc" }]
+  );
+  assert.equal(cookie304.policy, "passthrough");
+  assert.equal(cookie304.changed, false);
+
+  // Passthroughs: other origins, non-200/304, non-semver paths, SPA sub-routes, APIs
+  const passthroughCases = [
+    ["https://antigravity.google.com/r/machine-1", 200],
+    ["https://antigravity.google.com/r/machine-1", 304],
+    ["https://accounts.google.com/ServiceLogin", 200],
+    ["https://antigravity.static.usercontent.goog/web/latest/app.js", 200],
+    ["https://antigravity.static.usercontent.goog/web/2.34.0/c/cid-123", 200],
+    ["https://antigravity.static.usercontent.goog/web/2.34.0/api/status", 200],
+    ["https://antigravity.static.usercontent.goog/web/2.34.0/assets/app.js", 206],
+    ["https://antigravity.static.usercontent.goog/web/2.34.0/assets/app.js", 404],
+    ["https://antigravity.static.usercontent.goog/web/2.34.0/assets/app.js", 500]
+  ];
+  for (const [u, status] of passthroughCases) {
+    assert.equal(perfCache.classifyCachePolicy(u, status, []), "passthrough", `Expected passthrough for ${u} (${status})`);
+    const res = perfCache.rewriteResponseHeaders(u, status, [{ name: "Cache-Control", value: "no-store" }]);
+    assert.equal(res.changed, false);
+    assert.equal(res.policy, "passthrough");
+  }
+
+  // installCacheInterceptor registers webRequest.onHeadersReceived with expected filter & extraInfoSpec
+  const registered = [];
+  const mockBrowser = {
+    webRequest: {
+      onHeadersReceived: {
+        addListener(fn, filter, extra) {
+          registered.push({ fn, filter, extra });
+        }
+      }
+    }
+  };
+  assert.equal(perfCache.installCacheInterceptor(mockBrowser), true);
+  assert.equal(perfCache.installCacheInterceptor(mockBrowser), true); // idempotent
+  assert.equal(registered.length, 1);
+  assert.deepEqual(registered[0].filter, { urls: ["https://antigravity.static.usercontent.goog/web/*"] });
+  assert.deepEqual(registered[0].extra, ["blocking", "responseHeaders"]);
+
+  const hookOut = registered[0].fn({
+    url: "https://antigravity.static.usercontent.goog/web/2.34.0/assets/chunk.js",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/javascript" }]
+  });
+  assert.deepEqual(hookOut, {
+    responseHeaders: [
+      { name: "Content-Type", value: "application/javascript" },
+      { name: "Cache-Control", value: "public, max-age=31536000, immutable" }
+    ]
+  });
+  assert.equal(
+    registered[0].fn({
+      url: "https://antigravity.google.com/r/abc",
+      statusCode: 200,
+      responseHeaders: []
+    }),
+    undefined
+  );
+});
+
+test("perf_cache.js createOriginWarmer enforces cooldown & timeout and wires into background.js", async () => {
+  const perfSource = fs.readFileSync(path.join(EXT_DIR, "perf_cache.js"), "utf8");
+  const bgSource = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
+  const perfCache = require(path.join(EXT_DIR, "perf_cache.js"));
+
+  // Unit test createOriginWarmer directly with deterministic clock + abort check
+  let clockMs = 1000;
+  const fetchCalls = [];
+  const warmer = perfCache.createOriginWarmer(
+    (url, opts) => {
+      fetchCalls.push({ url, opts });
+      return Promise.resolve({ ok: true });
+    },
+    { now: () => clockMs, cooldownMs: 15000, timeoutMs: 4000 }
+  );
+
+  const first = await warmer.warmup();
+  assert.equal(first.skipped, false);
+  assert.equal(fetchCalls.length, 3);
+  assert.equal(fetchCalls[0].url, "https://antigravity.google.com/favicon.ico");
+  assert.equal(fetchCalls[1].url, "https://antigravity.static.usercontent.goog/favicon.ico");
+  assert.equal(fetchCalls[2].url, "https://www.gstatic.com/antigravity/logos/favicon.png");
+  assert.equal(fetchCalls[0].opts.mode, "no-cors");
+  assert.equal(fetchCalls[0].opts.cache, "no-store");
+  assert.equal(fetchCalls[0].opts.credentials, "omit");
+  assert.ok(fetchCalls[0].opts.signal, "Expected AbortController signal");
+
+  // Within 15000ms cooldown -> skipped
+  clockMs += 5000;
+  const skipped = await warmer.warmup();
+  assert.equal(skipped.skipped, true);
+  assert.equal(fetchCalls.length, 3);
+
+  // After 15000ms cooldown -> runs again
+  clockMs += 10000;
+  const second = await warmer.warmup();
+  assert.equal(second.skipped, false);
+  assert.equal(fetchCalls.length, 6);
+
+  // Timeout abort test
+  let aborted = false;
+  const hangWarmer = perfCache.createOriginWarmer(
+    (_url, opts) =>
+      new Promise((resolve) => {
+        opts.signal.addEventListener("abort", () => {
+          aborted = true;
+          resolve({ aborted: true });
+        });
+      }),
+    { urls: ["https://antigravity.static.usercontent.goog/favicon.ico"], timeoutMs: 25, cooldownMs: 0 }
+  );
+  await hangWarmer.warmup();
+  assert.equal(aborted, true);
+
+  // Integration with background.js: startup, APP_RESUMED >= 15000ms, and WARMUP_CONNECTIONS
+  let bgClock = 100000;
+  const bgFetchUrls = [];
+  const headerListeners = [];
+  const portMessageListeners = [];
+  const mockPort = {
+    postMessage() {},
+    onMessage: { addListener: (fn) => portMessageListeners.push(fn) },
+    onDisconnect: { addListener() {} },
+    disconnect() {}
+  };
+  const bgCtx = {
+    globalThis: null,
+    browser: {
+      runtime: {
+        connectNative: () => mockPort,
+        onMessage: { addListener() {} }
+      },
+      storage: { local: { async get() { return { enabled: true, customDict: {} }; }, async set() {} } },
+      tabs: { async query() { return []; }, onRemoved: { addListener() {} } },
+      webRequest: {
+        onHeadersReceived: {
+          addListener(fn, filter, extra) {
+            headerListeners.push({ fn, filter, extra });
+          }
+        }
+      }
+    },
+    fetch: (url) => {
+      bgFetchUrls.push(url);
+      return Promise.resolve({ ok: true });
+    },
+    AbortController,
+    Date: { now: () => bgClock },
+    Map, Set, WeakSet, Object, Array, String, Number, Boolean, RegExp, Promise, JSON, Math,
+    setTimeout, clearTimeout
+  };
+  bgCtx.globalThis = bgCtx;
+  vm.createContext(bgCtx);
+  vm.runInContext(perfSource, bgCtx);
+  vm.runInContext(bgSource, bgCtx);
+
+  assert.equal(headerListeners.length, 1, "background.js must install webRequest cache interceptor");
+  assert.equal(bgFetchUrls.length, 3, "background.js must warm origins on startup");
+
+  // Advance past 15s cooldown: short backgroundMs (<15000) does NOT warm; >=15000 warms
+  bgClock += 20000;
+  for (const fn of portMessageListeners) {
+    await fn({ type: "APP_RESUMED", backgroundMs: 5000 });
+  }
+  assert.equal(bgFetchUrls.length, 3);
+
+  for (const fn of portMessageListeners) {
+    await fn({ type: "APP_RESUMED", backgroundMs: 15000 });
+  }
+  assert.equal(bgFetchUrls.length, 6);
+
+  // WARMUP_CONNECTIONS respects cooldown unless elapsed
+  for (const fn of portMessageListeners) {
+    await fn({ type: "WARMUP_CONNECTIONS" });
+  }
+  assert.equal(bgFetchUrls.length, 6);
+
+  bgClock += 16000;
+  for (const fn of portMessageListeners) {
+    await fn({ type: "WARMUP_CONNECTIONS" });
+  }
+  assert.equal(bgFetchUrls.length, 9);
+});
+
+test("session_probe.js caches providers per Document in WeakMap and invalidates on disconnect or clearProviderCache", () => {
+  const probe = require(path.join(EXT_DIR, "session_probe.js"));
+
+  function makeFiberTree(store, router, trajCtx) {
+    let fiberReads = 0;
+    const leafFiber = { memoizedProps: { value: trajCtx }, child: null, sibling: null };
+    const routerFiber = { memoizedProps: { value: router }, child: leafFiber, sibling: null };
+    const rootFiber = {
+      memoizedProps: { value: { store } },
+      sibling: null,
+      get child() {
+        fiberReads++;
+        return routerFiber;
+      }
+    };
+    return { rootFiber, getFiberReads: () => fiberReads };
+  }
+
+  const fakeStore1 = {
+    getState: () => ({
+      trajectorySummaries: {
+        summaries: { "cid-1": { summary: "Session 1", status: 1, lastModifiedTime: { seconds: 100 } } }
+      }
+    })
+  };
+  const fakeRouter1 = { state: { location: { pathname: "/c/cid-1", search: {} } }, navigate() {} };
+  const fakeTraj1 = {
+    subscribe: () => () => {},
+    peek: () => ({ getState: () => ({ status: 1, contextWindowUsage: { estimatedTokensUsed: 20000, maxContextTokens: 100000 } }) })
+  };
+
+  const tree1 = makeFiberTree(fakeStore1, fakeRouter1, fakeTraj1);
+  const rootDiv1 = h("div", { id: "root" });
+  rootDiv1.wrappedJSObject = { __reactFiber$p1: tree1.rootFiber };
+  const doc = makeDoc(rootDiv1);
+  let activeRoot = rootDiv1;
+  doc.getElementById = (id) => (id === "root" ? activeRoot : null);
+  doc.querySelectorAll = () => [];
+
+  // 1st collectSnapshot traverses fiber tree once
+  const snap1 = probe.collectSnapshot(doc, { location: { pathname: "/c/cid-1" }, navigator: { onLine: true } });
+  assert.equal(snap1.currentConversationId, "cid-1");
+  const readsAfterFirst = tree1.getFiberReads();
+  assert.ok(readsAfterFirst > 0);
+
+  // 2nd collectSnapshot reuses WeakMap cache in O(1) without touching fiber tree
+  const snap2 = probe.collectSnapshot(doc, { location: { pathname: "/c/cid-1" }, navigator: { onLine: true } });
+  assert.equal(snap2.currentConversationId, "cid-1");
+  assert.equal(tree1.getFiberReads(), readsAfterFirst, "Expected O(1) cache hit with no extra fiber traversal");
+
+  // Disconnecting rootEl invalidates cache and discovers replacement root
+  const fakeStore2 = {
+    getState: () => ({
+      trajectorySummaries: {
+        summaries: { "cid-2": { summary: "Session 2", status: 2, lastModifiedTime: { seconds: 200 } } }
+      }
+    })
+  };
+  const fakeRouter2 = { state: { location: { pathname: "/c/cid-2", search: {} } }, navigate() {} };
+  const tree2 = makeFiberTree(fakeStore2, fakeRouter2, fakeTraj1);
+  const rootDiv2 = h("div", { id: "root" });
+  rootDiv2.wrappedJSObject = { __reactFiber$p2: tree2.rootFiber };
+
+  doc.body.removeChild(rootDiv1); // sets rootDiv1.isConnected = false
+  doc.body.appendChild(rootDiv2);
+  activeRoot = rootDiv2;
+
+  const snap3 = probe.collectSnapshot(doc, { location: { pathname: "/c/cid-2" }, navigator: { onLine: true } });
+  assert.equal(snap3.currentConversationId, "cid-2");
+  assert.equal(snap3.context.status, "running");
+  const readsAfterTree2First = tree2.getFiberReads();
+  assert.ok(readsAfterTree2First > 0);
+
+  // clearProviderCache(doc) forces full re-discovery on next collectSnapshot
+  assert.equal(probe.clearProviderCache(doc), true);
+  probe.collectSnapshot(doc, { location: { pathname: "/c/cid-2" }, navigator: { onLine: true } });
+  assert.equal(tree2.getFiberReads(), readsAfterTree2First * 2);
+});
+
+test("content.js uses cached SESSION_PROBE status, adaptive polling intervals, and requestIdleCallback on resume", async () => {
+  const contentSource = fs.readFileSync(path.join(EXT_DIR, "content.js"), "utf8");
+  const doc = makeDoc(h("div", "Idle"));
+  let domScanCount = 0;
+  doc.querySelectorAll = () => {
+    domScanCount++;
+    return [];
+  };
+  doc.removeEventListener = () => {};
+
+  let currentStatus = "running";
+  let probeCalls = 0;
+  const scheduledTimeouts = [];
+  const idleCalls = [];
+  const runtimeListeners = [];
+  const sentMessages = [];
+  const MockMO = createMockMutationObserverClass();
+  MockMO.instances = [];
+
+  const contentCtx = {
+    globalThis: null,
+    AG_I18N_DICT: dictZh,
+    AG_I18N_TRANSLATOR: translatorLib,
+    AG_SESSION_PROBE: {
+      collectSnapshot() {
+        probeCalls++;
+        return {
+          currentConversationId: "cid-1",
+          context: { status: currentStatus },
+          recentConversations: [],
+          probeMeta: { hasStore: true, hasRouter: true, hasAsp: true, summaryCount: 1 },
+          updatedAtMs: Date.now()
+        };
+      }
+    },
+    document: doc,
+    location: { href: "https://antigravity.static.usercontent.goog/web/2.34.0/c/cid-1" },
+    navigator: { onLine: true },
+    MutationObserver: MockMO,
+    Event: class MockEvent { constructor(t) { this.type = t; } },
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+    requestIdleCallback(cb, opts) {
+      idleCalls.push(opts);
+      return setTimeout(cb, 5);
+    },
+    cancelIdleCallback(id) {
+      clearTimeout(id);
+    },
+    browser: {
+      runtime: {
+        async sendMessage(msg) {
+          if (msg?.type === "GET_CONFIG") return { enabled: true, customDict: {} };
+          sentMessages.push(msg);
+          return { ok: true };
+        },
+        onMessage: { addListener: (fn) => runtimeListeners.push(fn) }
+      },
+      storage: {
+        local: { async get() { return { enabled: true, customDict: {} }; } },
+        onChanged: { addListener() {} }
+      }
+    },
+    Object, Array, String, Number, Boolean, Promise, Date, Math,
+    setTimeout(fn, ms) {
+      scheduledTimeouts.push(ms);
+      const t = setTimeout(fn, Math.min(ms, 20));
+      if (t && typeof t.unref === "function") t.unref();
+      return t;
+    },
+    clearTimeout
+  };
+  contentCtx.globalThis = contentCtx;
+  vm.createContext(contentCtx);
+  vm.runInContext(contentSource, contentCtx);
+
+  await new Promise((r) => setTimeout(r, 15));
+  for (const d of [300, 700, 1300, 2200]) {
+    assert.ok(scheduledTimeouts.includes(d), `Expected ${d}ms fast initial probe`);
+  }
+  assert.ok(scheduledTimeouts.includes(3000), "Expected 3000ms active poll when running");
+
+  // Transition to idle -> adaptive poll schedules 6000ms
+  currentStatus = "idle";
+  for (const fn of runtimeListeners) {
+    fn({ type: "REQUEST_SNAPSHOT" });
+  }
+  assert.ok(scheduledTimeouts.includes(6000), "Expected 6000ms idle poll after switching to idle");
+
+  // APP_RESUMED with running probe uses cached status (0 querySelectorAll scans) and requestIdleCallback({ timeout: 250 })
+  currentStatus = "running";
+  domScanCount = 0;
+  for (const fn of runtimeListeners) {
+    fn({ type: "APP_RESUMED", backgroundMs: 5000 });
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(domScanCount, 0, "hasRunningIndicator should use cached SESSION_PROBE without querySelectorAll scan");
+  assert.ok(idleCalls.some((o) => o && o.timeout === 250), "Expected requestIdleCallback with { timeout: 250 } on resume");
+  assert.ok(probeCalls >= 2);
+});
+
+// ---------------------------------------------------------------------------
+// 14. v1.3.0 Telemetry Blocker, PERF_STATS & Keep-Alive Pinger
+// ---------------------------------------------------------------------------
+test("perf_cache.js blocks pure telemetry URLs while allowing functional endpoints and tracks PERF_STATS in background.js", async () => {
+  const perfSource = fs.readFileSync(path.join(EXT_DIR, "perf_cache.js"), "utf8");
+  const bgSource = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
+  const perfCache = require(path.join(EXT_DIR, "perf_cache.js"));
+
+  const blockedUrls = [
+    "https://csp.withgoogle.com/csp/antigravity",
+    "https://play.google.com/log?format=json&hasfast=true",
+    "https://antigravity.google.com/_/GoogleAntigravity/cspreport?id=1",
+    "https://antigravity.google.com/_/GoogleAntigravity/web-reports?rt=j"
+  ];
+  for (const u of blockedUrls) {
+    assert.equal(perfCache.isBlockedTelemetryUrl(u), true, `Expected telemetry block for ${u}`);
+  }
+
+  const allowedUrls = [
+    "https://antigravity.google.com/r/sample-machine",
+    "https://antigravity.google.com/_/GoogleAntigravity/data/batchexecute?rpcids=abc",
+    "https://accounts.google.com/v3/signin",
+    "https://play.google.com/store/apps",
+    "https://antigravity.static.usercontent.goog/web/2.34.0/assets/main.js"
+  ];
+  for (const u of allowedUrls) {
+    assert.equal(perfCache.isBlockedTelemetryUrl(u), false, `Must NOT block functional URL ${u}`);
+  }
+
+  let clock = 50000;
+  const nativeSent = [];
+  const headerListeners = [];
+  const beforeRequestListeners = [];
+  const portMessageListeners = [];
+  const mockPort = {
+    postMessage(msg) {
+      nativeSent.push(JSON.parse(JSON.stringify(msg)));
+    },
+    onMessage: { addListener: (fn) => portMessageListeners.push(fn) },
+    onDisconnect: { addListener() {} },
+    disconnect() {}
+  };
+
+  const bgCtx = {
+    globalThis: null,
+    browser: {
+      runtime: {
+        connectNative: () => mockPort,
+        onMessage: { addListener() {} }
+      },
+      storage: { local: { async get() { return { enabled: true, customDict: {} }; }, async set() {} } },
+      tabs: { async query() { return []; }, onRemoved: { addListener() {} } },
+      webRequest: {
+        onHeadersReceived: {
+          addListener(fn, filter, extra) {
+            headerListeners.push({ fn, filter, extra });
+          }
+        },
+        onBeforeRequest: {
+          addListener(fn, filter, extra) {
+            beforeRequestListeners.push({ fn, filter, extra });
+          }
+        }
+      }
+    },
+    fetch: () => Promise.resolve({ ok: true }),
+    AbortController,
+    Date: { now: () => clock },
+    Map, Set, WeakSet, Object, Array, String, Number, Boolean, RegExp, Promise, JSON, Math,
+    setTimeout, clearTimeout
+  };
+  bgCtx.globalThis = bgCtx;
+  vm.createContext(bgCtx);
+  vm.runInContext(perfSource, bgCtx);
+  vm.runInContext(bgSource, bgCtx);
+
+  assert.equal(beforeRequestListeners.length, 1);
+  assert.deepEqual(Array.from(beforeRequestListeners[0].extra), ["blocking"]);
+
+  // Block telemetry and rewrite a 304 asset -> first event emits PERF_STATS immediately, second within 1500ms is throttled
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(beforeRequestListeners[0].fn({ url: "https://csp.withgoogle.com/csp/report" }))),
+    { cancel: true }
+  );
+  assert.equal(
+    beforeRequestListeners[0].fn({ url: "https://antigravity.google.com/_/GoogleAntigravity/data/batchexecute" }),
+    undefined
+  );
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(
+        headerListeners[0].fn({
+          url: "https://antigravity.static.usercontent.goog/web/2.34.0/assets/main.js",
+          statusCode: 304,
+          responseHeaders: [{ name: "Cache-Control", value: "no-cache" }]
+        })
+      )
+    ),
+    {
+      responseHeaders: [{ name: "Cache-Control", value: "public, max-age=31536000, immutable" }]
+    }
+  );
+
+  const statsEvents1 = nativeSent.filter((m) => m.type === "PERF_STATS");
+  assert.equal(statsEvents1.length, 1, "Throttled at 1500ms: only 1 immediate PERF_STATS expected within same tick");
+  assert.deepEqual(statsEvents1[0], { type: "PERF_STATS", cacheRewrites: 0, blockedTelemetry: 1 });
+  assert.deepEqual(JSON.parse(JSON.stringify(bgCtx.AG_PERF_CACHE.getPerfStats())), {
+    cacheRewrites: 1,
+    blockedTelemetry: 1
+  });
+
+  // Advance clock past 1500ms and block one more -> sends updated PERF_STATS immediately
+  clock += 1600;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(beforeRequestListeners[0].fn({ url: "https://play.google.com/log?format=json" }))),
+    { cancel: true }
+  );
+  const statsEvents2 = nativeSent.filter((m) => m.type === "PERF_STATS");
+  assert.deepEqual(statsEvents2.at(-1), { type: "PERF_STATS", cacheRewrites: 1, blockedTelemetry: 2 });
+});
+
+test("perf_cache.js createKeepAlivePinger supports start/stop/offline-skip and KEEP_ALIVE_HEARTBEAT in background.js", async () => {
+  const perfSource = fs.readFileSync(path.join(EXT_DIR, "perf_cache.js"), "utf8");
+  const bgSource = fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8");
+  const perfCache = require(path.join(EXT_DIR, "perf_cache.js"));
+
+  const pingUrls = [];
+  const navState = { onLine: true };
+  const scheduled = [];
+  const cleared = [];
+  let nextTimerId = 1;
+
+  const pinger = perfCache.createKeepAlivePinger(
+    (url, opts) => {
+      pingUrls.push({ url, opts });
+      return Promise.resolve({ ok: true });
+    },
+    {
+      intervalMs: 45000,
+      navigator: navState,
+      setTimeout(fn, ms) {
+        const id = nextTimerId++;
+        scheduled.push({ id, fn, ms });
+        return id;
+      },
+      clearTimeout(id) {
+        cleared.push(id);
+      }
+    }
+  );
+
+  assert.equal(pinger.isRunning(), false);
+  assert.equal(pinger.start(), true);
+  assert.equal(pinger.isRunning(), true);
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].ms, 45000);
+
+  // Trigger scheduled timer while online -> pings both origins
+  scheduled[0].fn();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(pingUrls.length, 2);
+  assert.equal(pingUrls[0].url, "https://antigravity.google.com/favicon.ico");
+  assert.equal(pingUrls[1].url, "https://antigravity.static.usercontent.goog/favicon.ico");
+  assert.equal(pingUrls[0].opts.mode, "no-cors");
+  assert.equal(pingUrls[0].opts.cache, "no-store");
+  assert.equal(pingUrls[0].opts.credentials, "omit");
+
+  // Offline skips pingNow cleanly
+  navState.onLine = false;
+  const offlineRes = await pinger.pingNow();
+  assert.equal(offlineRes.skipped, true);
+  assert.equal(offlineRes.reason, "offline");
+  assert.equal(pingUrls.length, 2);
+
+  // Stop cancels pending timer
+  assert.equal(pinger.stop(), true);
+  assert.equal(pinger.isRunning(), false);
+  assert.ok(cleared.includes(scheduled[1].id));
+
+  // Verify KEEP_ALIVE_HEARTBEAT toggles pinger in background.js
+  const bgTimers = [];
+  const bgCleared = [];
+  let bgTid = 100;
+  const portListeners = [];
+  const mockPort = {
+    postMessage() {},
+    onMessage: { addListener: (fn) => portListeners.push(fn) },
+    onDisconnect: { addListener() {} },
+    disconnect() {}
+  };
+  const bgCtx = {
+    globalThis: null,
+    browser: {
+      runtime: {
+        connectNative: () => mockPort,
+        onMessage: { addListener() {} }
+      },
+      storage: { local: { async get() { return { enabled: true, customDict: {} }; }, async set() {} } },
+      tabs: { async query() { return []; }, onRemoved: { addListener() {} } },
+      webRequest: {
+        onHeadersReceived: { addListener() {} },
+        onBeforeRequest: { addListener() {} }
+      }
+    },
+    fetch: () => Promise.resolve({ ok: true }),
+    navigator: { onLine: true },
+    AbortController,
+    Map, Set, WeakSet, Object, Array, String, Number, Boolean, RegExp, Promise, JSON, Math,
+    setTimeout(fn, ms) {
+      const id = bgTid++;
+      bgTimers.push({ id, fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      bgCleared.push(id);
+    }
+  };
+  bgCtx.globalThis = bgCtx;
+  vm.createContext(bgCtx);
+  vm.runInContext(perfSource, bgCtx);
+  vm.runInContext(bgSource, bgCtx);
+
+  const keepAliveTimers1 = bgTimers.filter((t) => t.ms === 45000);
+  assert.equal(keepAliveTimers1.length, 1, "background.js should start 45000ms keepAlivePinger on startup");
+
+  for (const fn of portListeners) {
+    await fn({ type: "KEEP_ALIVE_HEARTBEAT", enabled: false });
+  }
+  assert.ok(bgCleared.includes(keepAliveTimers1[0].id), "KEEP_ALIVE_HEARTBEAT false should stop pinger");
+
+  for (const fn of portListeners) {
+    await fn({ type: "KEEP_ALIVE_HEARTBEAT", enabled: true });
+  }
+  const keepAliveTimers2 = bgTimers.filter((t) => t.ms === 45000);
+  assert.equal(keepAliveTimers2.length, 2, "KEEP_ALIVE_HEARTBEAT true should restart pinger");
+});
+
+test("perf_cache.js binds Window setTimeout/clearTimeout/fetch to rootScope without Illegal invocation", async () => {
+  const perfSource = fs.readFileSync(path.join(EXT_DIR, "perf_cache.js"), "utf8");
+  const fetchUrls = [];
+  let expectedWindow = null;
+  const winCtx = {
+    AbortController,
+    Object, Array, String, Number, Boolean, RegExp, Set, WeakSet, Promise, Date, Math,
+    fetch(url) {
+      if (this !== expectedWindow) {
+        throw new TypeError("Illegal invocation: fetch");
+      }
+      fetchUrls.push(url);
+      return Promise.resolve({ ok: true });
+    },
+    setTimeout(fn, ms) {
+      if (this !== expectedWindow) {
+        throw new TypeError("'setTimeout' called on an object that does not implement interface Window.");
+      }
+      const t = setTimeout(fn, Math.min(ms, 10));
+      if (t && typeof t.unref === "function") t.unref();
+      return t;
+    },
+    clearTimeout(id) {
+      if (this !== expectedWindow) {
+        throw new TypeError("'clearTimeout' called on an object that does not implement interface Window.");
+      }
+      clearTimeout(id);
+    }
+  };
+  vm.createContext(winCtx);
+  expectedWindow = vm.runInContext("globalThis", winCtx);
+  vm.runInContext(perfSource, winCtx);
+
+  const warmer = winCtx.AG_PERF_CACHE.createOriginWarmer(null, { cooldownMs: 0, timeoutMs: 500 });
+  const warmRes = await warmer.warmup();
+  assert.equal(warmRes.skipped, false);
+  assert.equal(warmRes.count, 3);
+
+  const pinger = winCtx.AG_PERF_CACHE.createKeepAlivePinger(null, { intervalMs: 10, timeoutMs: 500 });
+  assert.equal(pinger.start(), true);
+  assert.equal(pinger.isRunning(), true);
+  await new Promise((r) => setTimeout(r, 25));
+  const pingRes = await pinger.pingNow();
+  assert.equal(pingRes.skipped, false);
+  assert.equal(pingRes.count, 2);
+  assert.equal(pinger.stop(), true);
+  assert.equal(pinger.isRunning(), false);
+  assert.ok(fetchUrls.length >= 5);
 });

@@ -37,6 +37,12 @@
     <string name="settings_remember_remote_desc">自动记住最后连接的远程机器，下次冷启动跳过设备列表直接进入</string>
     <string name="settings_auto_reconnect_switch">后台切回自动重连流</string>
     <string name="settings_auto_reconnect_desc">从后台返回发现运行中的对话卡住时自动同步最新进展（有未发草稿时仅提醒不覆盖）</string>
+    <string name="settings_keep_alive_switch">后台常驻秒开</string>
+    <string name="settings_keep_alive_desc">通过静音状态栏通知在后台保活已连接的远程会话，切回时无需重新加载网页（可在通知栏一键停止）</string>
+    <string name="keepalive_channel_name">后台常驻保活</string>
+    <string name="keepalive_notif_title">Antigravity 远程保活中</string>
+    <string name="keepalive_notif_text">会话已保持连接，点按秒回工作区</string>
+    <string name="keepalive_notif_stop">停止保活</string>
     <string name="settings_i18n_switch">界面中文汉化</string>
     <string name="settings_i18n_desc">开启后仅汉化控制界面文本，完整保留图标、代码块、终端与对话原文</string>
     <string name="settings_desktop_ua_switch">桌面端模式 (Desktop UA)</string>

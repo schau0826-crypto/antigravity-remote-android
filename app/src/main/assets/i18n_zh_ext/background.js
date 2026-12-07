@@ -1,8 +1,9 @@
-(function () {
+(function (rootScope) {
   "use strict";
 
   const NATIVE_APP_ID = "ag_remote_i18n";
-  const EXT_VERSION = "1.1.1";
+  const EXT_VERSION = "1.3.0";
+  const PERF_STATS_THROTTLE_MS = 1500;
   const TAB_URL_PATTERNS = [
     "https://antigravity.google.com/*",
     "https://*.antigravity.google.com/*",
@@ -23,7 +24,83 @@
   let stabilityTimer = null;
   let reconnectAttempts = 0;
   let lastStatsCount = 0;
+  let lastPerfStatsSentAt = 0;
+  let pendingPerfStatsTimer = null;
+  let lastSentCacheRewrites = -1;
+  let lastSentBlockedTelemetry = -1;
   const frameStatsMap = new Map();
+  const PERF_CACHE = rootScope && rootScope.AG_PERF_CACHE ? rootScope.AG_PERF_CACHE : null;
+  const fetchImpl =
+    typeof rootScope.fetch === "function"
+      ? rootScope.fetch.bind(rootScope)
+      : typeof fetch === "function"
+        ? fetch
+        : null;
+  const originWarmer =
+    PERF_CACHE && typeof PERF_CACHE.createOriginWarmer === "function"
+      ? PERF_CACHE.createOriginWarmer(fetchImpl)
+      : null;
+  const keepAlivePinger =
+    PERF_CACHE && typeof PERF_CACHE.createKeepAlivePinger === "function"
+      ? PERF_CACHE.createKeepAlivePinger(fetchImpl, {
+          navigator:
+            rootScope && rootScope.navigator
+              ? rootScope.navigator
+              : typeof navigator !== "undefined"
+                ? navigator
+                : null
+        })
+      : null;
+
+  function sendPerfStatsNow(stats) {
+    const cacheRewrites = Number(stats?.cacheRewrites) || 0;
+    const blockedTelemetry = Number(stats?.blockedTelemetry) || 0;
+    if (cacheRewrites === lastSentCacheRewrites && blockedTelemetry === lastSentBlockedTelemetry) {
+      return;
+    }
+    lastPerfStatsSentAt = Date.now();
+    lastSentCacheRewrites = cacheRewrites;
+    lastSentBlockedTelemetry = blockedTelemetry;
+    sendToNative({
+      type: "PERF_STATS",
+      cacheRewrites,
+      blockedTelemetry
+    });
+  }
+
+  function schedulePerfStatsReport(stats) {
+    if (!stats) {
+      return;
+    }
+    const cacheRewrites = Number(stats.cacheRewrites) || 0;
+    const blockedTelemetry = Number(stats.blockedTelemetry) || 0;
+    if (cacheRewrites === lastSentCacheRewrites && blockedTelemetry === lastSentBlockedTelemetry) {
+      return;
+    }
+    const now = Date.now();
+    const elapsed = now - lastPerfStatsSentAt;
+    if (lastPerfStatsSentAt === 0 || elapsed >= PERF_STATS_THROTTLE_MS) {
+      if (pendingPerfStatsTimer !== null) {
+        clearTimeout(pendingPerfStatsTimer);
+        pendingPerfStatsTimer = null;
+      }
+      sendPerfStatsNow({ cacheRewrites, blockedTelemetry });
+      return;
+    }
+    if (pendingPerfStatsTimer === null) {
+      pendingPerfStatsTimer = setTimeout(() => {
+        pendingPerfStatsTimer = null;
+        const latest =
+          PERF_CACHE && typeof PERF_CACHE.getPerfStats === "function"
+            ? PERF_CACHE.getPerfStats()
+            : { cacheRewrites, blockedTelemetry };
+        sendPerfStatsNow(latest);
+      }, PERF_STATS_THROTTLE_MS - elapsed);
+      if (pendingPerfStatsTimer && typeof pendingPerfStatsTimer.unref === "function") {
+        pendingPerfStatsTimer.unref();
+      }
+    }
+  }
 
   function isPlainObject(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -143,10 +220,31 @@
       const backgroundMs = Number.isFinite(Number(msg.backgroundMs))
         ? Math.max(0, Math.floor(Number(msg.backgroundMs)))
         : 0;
+      if (backgroundMs >= 15000 && originWarmer && typeof originWarmer.warmup === "function") {
+        originWarmer.warmup();
+      }
       await broadcastToTabs({
         type: "APP_RESUMED",
         backgroundMs
       });
+      return;
+    }
+
+    if (msg.type === "WARMUP_CONNECTIONS") {
+      if (originWarmer && typeof originWarmer.warmup === "function") {
+        originWarmer.warmup(Boolean(msg.force));
+      }
+      return;
+    }
+
+    if (msg.type === "KEEP_ALIVE_HEARTBEAT") {
+      if (keepAlivePinger) {
+        if (msg.enabled === false) {
+          keepAlivePinger.stop();
+        } else {
+          keepAlivePinger.start();
+        }
+      }
       return;
     }
 
@@ -382,5 +480,35 @@
     return undefined;
   });
 
+  try {
+    if (PERF_CACHE) {
+      if (typeof PERF_CACHE.onStatsChanged === "function") {
+        PERF_CACHE.onStatsChanged(schedulePerfStatsReport);
+      }
+      if (typeof PERF_CACHE.installCacheInterceptor === "function") {
+        PERF_CACHE.installCacheInterceptor(browser);
+      }
+      if (typeof PERF_CACHE.installTelemetryBlocker === "function") {
+        PERF_CACHE.installTelemetryBlocker(browser);
+      }
+    }
+  } catch (_err) {
+    // Keep native bridge startup resilient
+  }
+  try {
+    if (originWarmer && typeof originWarmer.warmup === "function") {
+      originWarmer.warmup();
+    }
+  } catch (_err) {
+    // Ignore warmup failures on startup
+  }
+  try {
+    if (keepAlivePinger && typeof keepAlivePinger.start === "function") {
+      keepAlivePinger.start();
+    }
+  } catch (_err) {
+    // Ignore keep-alive pinger startup failures
+  }
+
   connectNativePort();
-})();
+})(typeof globalThis !== "undefined" ? globalThis : this);

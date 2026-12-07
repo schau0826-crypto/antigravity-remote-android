@@ -15,3 +15,9 @@
 -keepclassmembers class * implements org.mozilla.geckoview.WebExtension$PortDelegate { *; }
 -keepclassmembers class * implements org.mozilla.geckoview.WebExtension$SessionTabDelegate { *; }
 -keepclassmembers class * implements org.mozilla.geckoview.WebExtension$TabDelegate { *; }
+
+# Keep GeckoView DebugConfig YAML parser (SnakeYAML) & performance config/service
+-keep class org.yaml.snakeyaml.** { *; }
+-dontwarn org.yaml.snakeyaml.**
+-keep class com.agremote.android.KeepAliveService { *; }
+-keep class com.agremote.android.GeckoPerfConfig { *; }
